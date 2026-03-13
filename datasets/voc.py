@@ -8,6 +8,7 @@ import numpy as np
 
 from PIL import Image
 from torchvision.datasets.utils import download_url, check_integrity
+from .depth_utils import normalize_depth
 
 DATASET_YEAR_DICT = {
     '2012': {
@@ -87,7 +88,9 @@ class VOCSegmentation(data.Dataset):
                  year='2012',
                  image_set='train',
                  download=False,
-                 transform=None):
+                 transform=None,
+                 depth_cache_dir=None,
+                 depth_norm='log_percentile'):
 
         is_aug=False
         if year=='2012_aug':
@@ -134,18 +137,39 @@ class VOCSegmentation(data.Dataset):
         self.masks = [os.path.join(mask_dir, x + ".png") for x in file_names]
         assert (len(self.images) == len(self.masks))
 
+        self.depth_cache_dir = depth_cache_dir
+        self.depth_norm = depth_norm
+        if depth_cache_dir is not None:
+            self.depths = [os.path.join(depth_cache_dir, x + ".npy") for x in file_names]
+        else:
+            self.depths = None
+
     def __getitem__(self, index):
         """
         Args:
             index (int): Index
         Returns:
-            tuple: (image, target) where target is the image segmentation.
+            tuple: (image, target) or (image, target, depth) if depth is available.
         """
         img = Image.open(self.images[index]).convert('RGB')
         target = Image.open(self.masks[index])
-        if self.transform is not None:
-            img, target = self.transform(img, target)
 
+        depth = None
+        if self.depths is not None:
+            depth_path = self.depths[index]
+            if os.path.exists(depth_path):
+                depth_np = np.load(depth_path)  # raw metric depth (H, W)
+                depth_np = normalize_depth(depth_np, method=self.depth_norm)
+                depth = Image.fromarray(depth_np, mode='F')
+
+        if self.transform is not None:
+            if depth is not None:
+                img, target, depth = self.transform(img, target, depth)
+            else:
+                img, target = self.transform(img, target)
+
+        if depth is not None:
+            return img, target, depth
         return img, target
 
 

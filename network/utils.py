@@ -18,6 +18,26 @@ class _SimpleSegmentationModel(nn.Module):
         return x
 
 
+class RGBDSegmentationModel(nn.Module):
+    """Segmentation model that takes separate RGB and depth inputs.
+
+    The backbone processes only RGB. The depth tensor is passed through
+    to the classifier (which contains a GeometryStem) via the feature dict.
+    """
+    def __init__(self, backbone, classifier):
+        super(RGBDSegmentationModel, self).__init__()
+        self.backbone = backbone
+        self.classifier = classifier
+
+    def forward(self, rgb, depth):
+        input_shape = rgb.shape[-2:]
+        features = self.backbone(rgb)
+        features['depth'] = depth
+        x = self.classifier(features)
+        x = F.interpolate(x, size=input_shape, mode='bilinear', align_corners=False)
+        return x
+
+
 class IntermediateLayerGetter(nn.ModuleDict):
     """
     Module wrapper that returns intermediate layers from a model

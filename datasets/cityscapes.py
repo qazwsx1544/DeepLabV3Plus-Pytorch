@@ -6,6 +6,7 @@ import torch
 import torch.utils.data as data
 from PIL import Image
 import numpy as np
+from .depth_utils import normalize_depth
 
 
 class Cityscapes(data.Dataset):
@@ -70,7 +71,8 @@ class Cityscapes(data.Dataset):
     #train_id_to_color = np.array(train_id_to_color)
     #id_to_train_id = np.array([c.category_id for c in classes], dtype='uint8') - 1
 
-    def __init__(self, root, split='train', mode='fine', target_type='semantic', transform=None):
+    def __init__(self, root, split='train', mode='fine', target_type='semantic', transform=None,
+                 depth_cache_dir=None, depth_norm='log_percentile'):
         self.root = os.path.expanduser(root)
         self.mode = 'gtFine'
         self.target_type = target_type
@@ -90,7 +92,7 @@ class Cityscapes(data.Dataset):
         if not os.path.isdir(self.images_dir) or not os.path.isdir(self.targets_dir):
             raise RuntimeError('Dataset not found or incomplete. Please make sure all required folders for the'
                                ' specified "split" and "mode" are inside the "root" directory')
-        
+
         for city in os.listdir(self.images_dir):
             img_dir = os.path.join(self.images_dir, city)
             target_dir = os.path.join(self.targets_dir, city)
@@ -100,6 +102,17 @@ class Cityscapes(data.Dataset):
                 target_name = '{}_{}'.format(file_name.split('_leftImg8bit')[0],
                                              self._get_target_suffix(self.mode, self.target_type))
                 self.targets.append(os.path.join(target_dir, target_name))
+
+        self.depth_cache_dir = depth_cache_dir
+        self.depth_norm = depth_norm
+        if depth_cache_dir is not None:
+            self.depths = []
+            for img_path in self.images:
+                # e.g. leftImg8bit/train/city/file_leftImg8bit.png -> file_leftImg8bit.npy
+                base_name = os.path.splitext(os.path.basename(img_path))[0]
+                self.depths.append(os.path.join(depth_cache_dir, base_name + '.npy'))
+        else:
+            self.depths = None
 
     @classmethod
     def encode_target(cls, target):
@@ -116,14 +129,28 @@ class Cityscapes(data.Dataset):
         Args:
             index (int): Index
         Returns:
-            tuple: (image, target) where target is a tuple of all target types if target_type is a list with more
-            than one item. Otherwise target is a json object if target_type="polygon", else the image segmentation.
+            tuple: (image, target) or (image, target, depth) if depth is available.
         """
         image = Image.open(self.images[index]).convert('RGB')
         target = Image.open(self.targets[index])
+
+        depth = None
+        if self.depths is not None:
+            depth_path = self.depths[index]
+            if os.path.exists(depth_path):
+                depth_np = np.load(depth_path)  # raw metric depth (H, W)
+                depth_np = normalize_depth(depth_np, method=self.depth_norm)
+                depth = Image.fromarray(depth_np, mode='F')
+
         if self.transform:
-            image, target = self.transform(image, target)
+            if depth is not None:
+                image, target, depth = self.transform(image, target, depth)
+            else:
+                image, target = self.transform(image, target)
         target = self.encode_target(target)
+
+        if depth is not None:
+            return image, target, depth
         return image, target
 
     def __len__(self):

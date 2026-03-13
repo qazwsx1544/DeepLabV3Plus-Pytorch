@@ -84,6 +84,15 @@ def get_argparser():
     parser.add_argument("--year", type=str, default='2012',
                         choices=['2012_aug', '2012', '2011', '2009', '2008', '2007'], help='year of VOC')
 
+    # RGBD / Depth Options
+    parser.add_argument("--use_depth", action='store_true', default=False,
+                        help="enable RGBD mode with GeometryStem depth fusion")
+    parser.add_argument("--depth_cache_dir", type=str, default=None,
+                        help="directory containing cached depth maps (.npy from generate_depth_cache.py)")
+    parser.add_argument("--depth_norm", type=str, default='log_percentile',
+                        choices=['log_percentile', 'minmax', 'raw'],
+                        help="depth normalization method (default: log_percentile)")
+
     # Visdom options
     parser.add_argument("--enable_vis", action='store_true', default=False,
                         help="use visdom for visualization")
@@ -123,10 +132,15 @@ def get_dataset(opts):
                 et.ExtNormalize(mean=[0.485, 0.456, 0.406],
                                 std=[0.229, 0.224, 0.225]),
             ])
+        depth_kwargs = {}
+        if opts.use_depth and opts.depth_cache_dir:
+            depth_kwargs = dict(depth_cache_dir=opts.depth_cache_dir, depth_norm=opts.depth_norm)
         train_dst = VOCSegmentation(root=opts.data_root, year=opts.year,
-                                    image_set='train', download=opts.download, transform=train_transform)
+                                    image_set='train', download=opts.download, transform=train_transform,
+                                    **depth_kwargs)
         val_dst = VOCSegmentation(root=opts.data_root, year=opts.year,
-                                  image_set='val', download=False, transform=val_transform)
+                                  image_set='val', download=False, transform=val_transform,
+                                  **depth_kwargs)
 
     if opts.dataset == 'cityscapes':
         train_transform = et.ExtCompose([
@@ -146,10 +160,13 @@ def get_dataset(opts):
                             std=[0.229, 0.224, 0.225]),
         ])
 
+        depth_kwargs = {}
+        if opts.use_depth and opts.depth_cache_dir:
+            depth_kwargs = dict(depth_cache_dir=opts.depth_cache_dir, depth_norm=opts.depth_norm)
         train_dst = Cityscapes(root=opts.data_root,
-                               split='train', transform=train_transform)
+                               split='train', transform=train_transform, **depth_kwargs)
         val_dst = Cityscapes(root=opts.data_root,
-                             split='val', transform=val_transform)
+                             split='val', transform=val_transform, **depth_kwargs)
     return train_dst, val_dst
 
 
@@ -165,12 +182,21 @@ def validate(opts, model, loader, device, metrics, ret_samples_ids=None):
         img_id = 0
 
     with torch.no_grad():
-        for i, (images, labels) in tqdm(enumerate(loader)):
+        for i, batch in tqdm(enumerate(loader)):
+            if opts.use_depth and len(batch) == 3:
+                images, labels, depths = batch
+                depths = depths.to(device, dtype=torch.float32)
+            else:
+                images, labels = batch
+                depths = None
 
             images = images.to(device, dtype=torch.float32)
             labels = labels.to(device, dtype=torch.long)
 
-            outputs = model(images)
+            if depths is not None:
+                outputs = model(images, depths)
+            else:
+                outputs = model(images)
             preds = outputs.detach().max(dim=1)[1].cpu().numpy()
             targets = labels.cpu().numpy()
 
@@ -244,7 +270,14 @@ def main():
           (opts.dataset, len(train_dst), len(val_dst)))
 
     # Set up model (all models are 'constructed at network.modeling)
-    model = network.modeling.__dict__[opts.model](num_classes=opts.num_classes, output_stride=opts.output_stride)
+    if opts.use_depth:
+        model_name = opts.model + '_rgbd'
+        if model_name not in network.modeling.__dict__:
+            raise ValueError(f"RGBD model '{model_name}' not found. "
+                             f"Available RGBD models: deeplabv3plus_resnet50_rgbd, deeplabv3plus_resnet101_rgbd")
+        model = network.modeling.__dict__[model_name](num_classes=opts.num_classes, output_stride=opts.output_stride)
+    else:
+        model = network.modeling.__dict__[opts.model](num_classes=opts.num_classes, output_stride=opts.output_stride)
     if opts.separable_conv and 'plus' in opts.model:
         network.convert_to_separable_conv(model.classifier)
     utils.set_bn_momentum(model.backbone, momentum=0.01)
@@ -324,14 +357,24 @@ def main():
         # =====  Train  =====
         model.train()
         cur_epochs += 1
-        for (images, labels) in train_loader:
+        for batch in train_loader:
             cur_itrs += 1
+
+            if opts.use_depth and len(batch) == 3:
+                images, labels, depths = batch
+                depths = depths.to(device, dtype=torch.float32)
+            else:
+                images, labels = batch
+                depths = None
 
             images = images.to(device, dtype=torch.float32)
             labels = labels.to(device, dtype=torch.long)
 
             optimizer.zero_grad()
-            outputs = model(images)
+            if depths is not None:
+                outputs = model(images, depths)
+            else:
+                outputs = model(images)
             loss = criterion(outputs, labels)
             loss.backward()
             optimizer.step()

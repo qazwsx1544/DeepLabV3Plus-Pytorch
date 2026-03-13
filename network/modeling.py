@@ -1,5 +1,5 @@
-from .utils import IntermediateLayerGetter
-from ._deeplab import DeepLabHead, DeepLabHeadV3Plus, DeepLabV3
+from .utils import IntermediateLayerGetter, RGBDSegmentationModel
+from ._deeplab import DeepLabHead, DeepLabHeadV3Plus, DeepLabHeadV3PlusRGBD, DeepLabV3
 from .backbone import (
     resnet,
     mobilenetv2,
@@ -220,3 +220,39 @@ def deeplabv3plus_xception(num_classes=21, output_stride=8, pretrained_backbone=
         pretrained_backbone (bool): If True, use the pretrained backbone.
     """
     return _load_model('deeplabv3plus', 'xception', num_classes, output_stride=output_stride, pretrained_backbone=pretrained_backbone)
+
+
+# Deeplab v3+ RGBD (with GeometryStem for depth fusion)
+def _segm_resnet_rgbd(backbone_name, num_classes, output_stride, pretrained_backbone):
+    if output_stride == 8:
+        replace_stride_with_dilation = [False, True, True]
+        aspp_dilate = [12, 24, 36]
+    else:
+        replace_stride_with_dilation = [False, False, True]
+        aspp_dilate = [6, 12, 18]
+
+    backbone = resnet.__dict__[backbone_name](
+        pretrained=pretrained_backbone,
+        replace_stride_with_dilation=replace_stride_with_dilation)
+
+    inplanes = 2048
+    low_level_planes = 256
+
+    return_layers = {'layer4': 'out', 'layer1': 'low_level'}
+    classifier = DeepLabHeadV3PlusRGBD(inplanes, low_level_planes, num_classes, aspp_dilate)
+
+    backbone = IntermediateLayerGetter(backbone, return_layers=return_layers)
+    model = RGBDSegmentationModel(backbone, classifier)
+    return model
+
+
+def deeplabv3plus_resnet50_rgbd(num_classes=21, output_stride=8, pretrained_backbone=True):
+    """Constructs a DeepLabV3+ RGBD model with a ResNet-50 backbone and GeometryStem."""
+    return _segm_resnet_rgbd('resnet50', num_classes, output_stride=output_stride,
+                             pretrained_backbone=pretrained_backbone)
+
+
+def deeplabv3plus_resnet101_rgbd(num_classes=21, output_stride=8, pretrained_backbone=True):
+    """Constructs a DeepLabV3+ RGBD model with a ResNet-101 backbone and GeometryStem."""
+    return _segm_resnet_rgbd('resnet101', num_classes, output_stride=output_stride,
+                             pretrained_backbone=pretrained_backbone)

@@ -2,7 +2,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .utils import _SimpleSegmentationModel
+from .utils import _SimpleSegmentationModel, RGBDSegmentationModel
 
 
 __all__ = ["DeepLabV3"]
@@ -57,6 +57,86 @@ class DeepLabHeadV3Plus(nn.Module):
             elif isinstance(m, (nn.BatchNorm2d, nn.GroupNorm)):
                 nn.init.constant_(m.weight, 1)
                 nn.init.constant_(m.bias, 0)
+
+class GeometryStem(nn.Module):
+    """Shallow convolutional network for extracting depth geometry features.
+
+    Produces features at 1/4 resolution to align with low-level features
+    from the RGB backbone.
+    """
+    def __init__(self, in_channels=1, out_channels=48):
+        super(GeometryStem, self).__init__()
+        mid_channels = max(out_channels // 2, 16)
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_channels, mid_channels, 3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(mid_channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(mid_channels, out_channels, 3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+        )
+        self._init_weight()
+
+    def forward(self, x):
+        return self.stem(x)
+
+    def _init_weight(self):
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight)
+            elif isinstance(m, (nn.BatchNorm2d, nn.GroupNorm)):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias, 0)
+
+
+class DeepLabHeadV3PlusRGBD(nn.Module):
+    """DeepLabV3+ head with an independent GeometryStem for depth fusion.
+
+    Fuses RGB low-level features, ASPP high-level features, and depth
+    geometry features via concatenation in the decoder.
+    """
+    def __init__(self, in_channels, low_level_channels, num_classes,
+                 aspp_dilate=[12, 24, 36], depth_feat_channels=48):
+        super(DeepLabHeadV3PlusRGBD, self).__init__()
+        self.project = nn.Sequential(
+            nn.Conv2d(low_level_channels, 48, 1, bias=False),
+            nn.BatchNorm2d(48),
+            nn.ReLU(inplace=True),
+        )
+
+        self.geometry_stem = GeometryStem(in_channels=1, out_channels=depth_feat_channels)
+        self.aspp = ASPP(in_channels, aspp_dilate)
+
+        fused_channels = 48 + 256 + depth_feat_channels  # low_level + ASPP + depth
+        self.classifier = nn.Sequential(
+            nn.Conv2d(fused_channels, 256, 3, padding=1, bias=False),
+            nn.BatchNorm2d(256),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(256, num_classes, 1)
+        )
+        self._init_weight()
+
+    def forward(self, feature):
+        low_level_feature = self.project(feature['low_level'])
+        output_feature = self.aspp(feature['out'])
+        output_feature = F.interpolate(output_feature, size=low_level_feature.shape[2:],
+                                       mode='bilinear', align_corners=False)
+
+        depth_feature = self.geometry_stem(feature['depth'])
+        if depth_feature.shape[2:] != low_level_feature.shape[2:]:
+            depth_feature = F.interpolate(depth_feature, size=low_level_feature.shape[2:],
+                                          mode='bilinear', align_corners=False)
+
+        return self.classifier(torch.cat([low_level_feature, output_feature, depth_feature], dim=1))
+
+    def _init_weight(self):
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight)
+            elif isinstance(m, (nn.BatchNorm2d, nn.GroupNorm)):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias, 0)
+
 
 class DeepLabHead(nn.Module):
     def __init__(self, in_channels, num_classes, aspp_dilate=[12, 24, 36]):

@@ -9,6 +9,7 @@ import numpy as np
 
 from torch.utils import data
 from datasets import VOCSegmentation, Cityscapes, cityscapes
+from datasets.depth_utils import normalize_depth
 from torchvision import transforms as T
 from metrics import StreamSegMetrics
 
@@ -51,11 +52,20 @@ def get_argparser():
                         help='batch size for validation (default: 4)')
     parser.add_argument("--crop_size", type=int, default=513)
 
-    
+
     parser.add_argument("--ckpt", default=None, type=str,
                         help="resume from checkpoint")
     parser.add_argument("--gpu_id", type=str, default='0',
                         help="GPU ID")
+
+    # RGBD / Depth Options
+    parser.add_argument("--use_depth", action='store_true', default=False,
+                        help="enable RGBD mode with GeometryStem depth fusion")
+    parser.add_argument("--depth_cache_dir", type=str, default=None,
+                        help="directory containing cached depth maps (.npy)")
+    parser.add_argument("--depth_norm", type=str, default='log_percentile',
+                        choices=['log_percentile', 'minmax', 'raw'],
+                        help="depth normalization method")
     return parser
 
 def main():
@@ -80,13 +90,19 @@ def main():
                 image_files.extend(files)
     elif os.path.isfile(opts.input):
         image_files.append(opts.input)
-    
+
     # Set up model (all models are 'constructed at network.modeling)
-    model = network.modeling.__dict__[opts.model](num_classes=opts.num_classes, output_stride=opts.output_stride)
+    if opts.use_depth:
+        model_name = opts.model + '_rgbd'
+        if model_name not in network.modeling.__dict__:
+            raise ValueError(f"RGBD model '{model_name}' not found.")
+        model = network.modeling.__dict__[model_name](num_classes=opts.num_classes, output_stride=opts.output_stride)
+    else:
+        model = network.modeling.__dict__[opts.model](num_classes=opts.num_classes, output_stride=opts.output_stride)
     if opts.separable_conv and 'plus' in opts.model:
         network.convert_to_separable_conv(model.classifier)
     utils.set_bn_momentum(model.backbone, momentum=0.01)
-    
+
     if opts.ckpt is not None and os.path.isfile(opts.ckpt):
         # https://github.com/VainF/DeepLabV3Plus-Pytorch/issues/8#issuecomment-605601402, @PytaichukBohdan
         checkpoint = torch.load(opts.ckpt, map_location=torch.device('cpu'))
@@ -126,8 +142,24 @@ def main():
             img = Image.open(img_path).convert('RGB')
             img = transform(img).unsqueeze(0) # To tensor of NCHW
             img = img.to(device)
-            
-            pred = model(img).max(1)[1].cpu().numpy()[0] # HW
+
+            if opts.use_depth and opts.depth_cache_dir:
+                depth_path = os.path.join(opts.depth_cache_dir, img_name + '.npy')
+                if os.path.exists(depth_path):
+                    depth_np = np.load(depth_path)
+                    depth_np = normalize_depth(depth_np, method=opts.depth_norm)
+                    depth_tensor = torch.from_numpy(depth_np).unsqueeze(0).unsqueeze(0).to(device)  # (1,1,H,W)
+                    # Resize depth to match image size if needed
+                    if depth_tensor.shape[2:] != img.shape[2:]:
+                        depth_tensor = torch.nn.functional.interpolate(
+                            depth_tensor, size=img.shape[2:], mode='bilinear', align_corners=False)
+                    pred = model(img, depth_tensor).max(1)[1].cpu().numpy()[0]
+                else:
+                    print(f"Warning: depth cache not found for {img_name}, skipping depth")
+                    pred = model(img).max(1)[1].cpu().numpy()[0]
+            else:
+                pred = model(img).max(1)[1].cpu().numpy()[0] # HW
+
             colorized_preds = decode_fn(pred).astype('uint8')
             colorized_preds = Image.fromarray(colorized_preds)
             if opts.save_val_results_to:
